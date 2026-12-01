@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.net.wifi.WifiManager
 import android.os.PowerManager
 import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
@@ -82,6 +83,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     private var nsdManager: NsdServiceManager? = null
     private var usbAdvertiser: UsbMdnsAdvertiser? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
     private var foregroundStarted = false
     private var lastOrientation = Configuration.ORIENTATION_UNDEFINED
 
@@ -371,6 +373,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airplay:server").apply { acquire() }
+        _acquireWifiLocks()
 
         nsdManager = NsdServiceManager(this).apply { acquireMulticastLock() }
 
@@ -510,6 +513,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         nsdManager = null
         wakeLock?.release()
         wakeLock = null
+        _releaseWifiLocks()
         _serverState.value = ServerState.ERROR
         if (foregroundStarted) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -545,6 +549,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         nsdManager = null
         wakeLock?.release()
         wakeLock = null
+        _releaseWifiLocks()
         videoRenderer.release()
         airPlayVideoPlayer.stop()
         mediaSession?.isActive = false
@@ -1174,6 +1179,35 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         STOPPED,
         RUNNING,
         ERROR
+    }
+
+    // keep wifi out of power save while serving: power-save batching delays audio packets
+    // and clock-sync replies, which shows up as choppy audio under other network traffic.
+    // high-perf works in the background up to API 33; low-latency (API 29+) while in front
+    @Suppress("DEPRECATION")
+    private fun _acquireWifiLocks() {
+        _releaseWifiLocks()
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val modes = buildList {
+            add(WifiManager.WIFI_MODE_FULL_HIGH_PERF)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) add(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
+        }
+        wifiLocks = modes.mapNotNull { mode ->
+            try {
+                wm.createWifiLock(mode, "airplay:server:$mode").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (e: Exception) {
+                log("Wi-Fi lock unavailable: ${e.message}")
+                null
+            }
+        }
+    }
+
+    private fun _releaseWifiLocks() {
+        wifiLocks.forEach { if (it.isHeld) it.release() }
+        wifiLocks = emptyList()
     }
 
     companion object {

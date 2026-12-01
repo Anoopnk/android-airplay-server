@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "audio_time.h"
 
@@ -256,31 +257,12 @@ public:
         // no-op in static-cushion mode
         mTracker.observe(ptsNs, monoNs(), durNs);
 
-        bool synced = false;
         if (mSync.load(std::memory_order_relaxed)) {
-            // lead > 0: packet early, < 0: late, relative to when the write head plays
-            const int64_t leadNs = ptsNs - playoutHeadNs();
-            const int64_t tolNs = std::max(SYNC_TOLERANCE_NS, mOutputBufferNs.load(std::memory_order_relaxed));
-            if (leadNs < -tolNs && mSyncDroppedNs < SYNC_MAX_DROP_NS) {
-                // late: drop so we catch up. bounded so a sender whose timestamps are
-                // always in the past degrades to play-on-arrival instead of silence
-                mSyncDroppedNs += durNs;
-                mExpectedPtsNs = ptsNs + durNs;
-                mMetrics.countDrop();
-                return;
-            }
-            if (leadNs >= -tolNs) mSyncDroppedNs = 0;
-            if (leadNs > tolNs && leadNs < SYNC_MAX_LEAD_NS) {
-                // early: hold it back with silence until its presentation time
-                writeSilenceFrames((size_t)(leadNs * mSampleRate / NS_PER_SEC));
-                mMetrics.countSilence();
-                synced = true;
-            }
+            writeSynced(pcm, samples, ptsNs, durNs);
+            return;
         }
 
-        if (synced) {
-            // already placed on the wall-clock timeline
-        } else if (gapNs > MAX_GAP_NS || gapNs < -MAX_GAP_NS) {
+        if (gapNs > MAX_GAP_NS || gapNs < -MAX_GAP_NS) {
             // discontinuity: write immediately. new sound after long silence resets
             // backlog to ideal size (less latency); on clock resync we keep the sound
         } else if (gapNs > SLACK_NS) {
@@ -399,6 +381,74 @@ public:
 
 private:
 
+    /*
+     * sync mode: keep the stream contiguous and steer it onto the sender's timeline.
+     * timestamps jitter (clock estimate updates, wifi contention) and the two clocks
+     * drift, so small errors are averaged and corrected by stretching or shrinking a
+     * packet by one frame (inaudible); only large jumps (stream start, seek, stall) are
+     * corrected at once with silence or by dropping
+     */
+    void writeSynced(const int16_t *pcm, size_t samples, int64_t ptsNs, int64_t durNs) {
+        mExpectedPtsNs = ptsNs + durNs;
+        const int64_t leadNs = ptsNs - playoutHeadNs();  // > 0: early, < 0: late
+
+        if (leadNs > SYNC_HARD_NS || leadNs < -SYNC_HARD_NS) {
+            if (leadNs < 0) {
+                // late: drop to catch up. bounded so a sender whose timestamps are
+                // always in the past plays late instead of going silent
+                if (mSyncDroppedNs < SYNC_MAX_DROP_NS) {
+                    mSyncDroppedNs += durNs;
+                    mMetrics.countDrop();
+                    return;
+                }
+            } else if (leadNs < SYNC_MAX_LEAD_NS) {
+                // early: hold it back with silence until its presentation time
+                writeSilenceFrames((size_t)(leadNs * mSampleRate / NS_PER_SEC));
+                mMetrics.countSilence();
+            }
+            mSyncFiltered = false;  // timeline jumped: restart the error average
+            mRing.write(pcm, samples);
+            return;
+        }
+        mSyncDroppedNs = 0;
+
+        // average the error over ~SYNC_SMOOTH so timestamp jitter doesn't steer playback
+        if (!mSyncFiltered) {
+            mSyncErrNs = leadNs;
+            mSyncFiltered = true;
+        } else {
+            mSyncErrNs += (leadNs - mSyncErrNs) * durNs / SYNC_SMOOTH_NS;
+        }
+
+        const size_t frames = samples / mChannels;
+        int adj = 0;
+        if (mSyncErrNs > SYNC_DEADBAND_NS) adj = 1;        // early: stretch, plays later
+        else if (mSyncErrNs < -SYNC_DEADBAND_NS) adj = -1; // late: shrink, catches up
+        if (adj == 0 || frames < MIN_RESAMPLE_FRAMES) {
+            mRing.write(pcm, samples);
+            return;
+        }
+        writeResampled(pcm, frames, frames + adj);
+    }
+
+    // linear-interpolate n frames to m frames (m = n +/- 1), endpoints kept
+    void writeResampled(const int16_t *pcm, size_t n, size_t m) {
+        mResampleBuf.resize(m * mChannels);
+        const int64_t den = (int64_t)(m - 1);
+        for (size_t i = 0; i < m; i++) {
+            const int64_t pos = (int64_t)i * (int64_t)(n - 1);
+            const size_t i0 = (size_t)(pos / den);
+            const int64_t frac = pos % den;
+            const size_t i1 = i0 + 1 < n ? i0 + 1 : i0;
+            for (int c = 0; c < mChannels; c++) {
+                const int64_t a = pcm[i0 * mChannels + c];
+                const int64_t b = pcm[i1 * mChannels + c];
+                mResampleBuf[i * mChannels + c] = (int16_t)(a + (b - a) * frac / den);
+            }
+        }
+        mRing.write(mResampleBuf.data(), mResampleBuf.size());
+    }
+
     // estimated wall-clock (CLOCK_REALTIME) time the next written sample becomes audible
     int64_t playoutHeadNs() const {
         const int64_t availNs = (int64_t)(mRing.available() / mChannels) * NS_PER_SEC / mSampleRate;
@@ -431,9 +481,12 @@ private:
     static constexpr int TRIM_SUSTAIN_MS = 2000;         // backlog must exceed cap this long before trim
     static constexpr int64_t TRIM_SUSTAIN_NS = (int64_t)TRIM_SUSTAIN_MS * 1'000'000LL;
     static constexpr int SYNC_HEADROOM_MS = 4000;                // ring room for audio held until its time
-    static constexpr int64_t SYNC_TOLERANCE_NS = 40'000'000LL;   // ignore smaller sync errors (callback granularity)
+    static constexpr int64_t SYNC_HARD_NS = 200'000'000LL;       // larger errors: correct at once (silence/drop)
+    static constexpr int64_t SYNC_DEADBAND_NS = 5'000'000LL;     // smaller averaged errors: leave alone
+    static constexpr int64_t SYNC_SMOOTH_NS = 1'000'000'000LL;   // error averaging window
     static constexpr int64_t SYNC_MAX_LEAD_NS = 3'000'000'000LL; // further ahead = bogus timestamp, don't wait
-    static constexpr int64_t SYNC_MAX_DROP_NS = 500'000'000LL;   // stop dropping late audio after this much
+    static constexpr int64_t SYNC_MAX_DROP_NS = 3'000'000'000LL; // stop dropping late audio after this much
+    static constexpr size_t MIN_RESAMPLE_FRAMES = 64;            // don't stretch tiny packets
 
     const int mSampleRate;
     const int mChannels;
@@ -449,6 +502,9 @@ private:
     std::atomic<int64_t> mOutputBufferNs{0};   // oboe buffer duration
     std::atomic<int64_t> mOutputLatencyNs{0};  // measured oboe output latency, 0 = unknown
     int64_t mSyncDroppedNs = 0;          // producer-only: consecutive late audio dropped
+    int64_t mSyncErrNs = 0;              // producer-only: averaged sync error (> 0 early)
+    bool mSyncFiltered = false;          // producer-only: mSyncErrNs initialised
+    std::vector<int16_t> mResampleBuf;   // producer-only: scratch for stretched packets
 
     int64_t mExpectedPtsNs = 0;          // presentation time expected at write head
 };
