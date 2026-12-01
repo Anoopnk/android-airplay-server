@@ -1,0 +1,48 @@
+name: Debug APK
+
+# builds an installable debug APK on GitHub (no signing secrets needed) and attaches
+# it to the run as an artifact; download from the run page or `gh run download`
+on:
+  push:
+    branches:
+      - "feature/**"
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "Comma-separated ABIs, or all"
+        required: false
+        default: "arm64-v8a"
+
+concurrency:
+  group: debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Use JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: "zulu"
+          java-version: "21"
+          cache: "gradle"
+
+      - name: Build
+        env:
+          ABIS: ${{ github.event.inputs.abis || 'arm64-v8a' }}
+        run: |
+          chmod +x ./gradlew
+          if [ "$ABIS" != "all" ]; then ./gradlew assembleDebug -Pabis="$ABIS" --stacktrace
+          else ./gradlew assembleDebug --stacktrace; fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: airplay-debug-${{ github.sha }}
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 14

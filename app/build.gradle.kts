@@ -12,6 +12,8 @@ val localProps = Properties().apply {
 }
 
 val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+// debug builds can be narrowed with -Pabis=arm64-v8a (CI uses this to build faster)
+val debugAbis = (findProperty("abis") as String?)?.split(",")?.map(String::trim) ?: allAbis
 
 android {
     namespace = "io.github.jqssun.airplay"
@@ -52,7 +54,10 @@ android {
 
     buildTypes {
         debug {
-            ndk { abiFilters += allAbis }
+            // separate app id: installs next to the release app instead of conflicting with its signature
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            ndk { abiFilters += debugAbis }
         }
         release {
             isMinifyEnabled = true

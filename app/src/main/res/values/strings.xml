@@ -169,6 +169,8 @@
     <string name="setting_audio_delay">Override audio delay</string>
     <string name="setting_audio_delay_desc">Set a custom audio latency reported to sender</string>
     <string name="audio_delay_value">%dms</string>
+    <string name="setting_audio_sync">Sync audio to sender</string>
+    <string name="setting_audio_sync_desc">Audio-only streams: play audio at the time the sender scheduled it (like UxPlay -async 0) instead of as soon as it arrives. Does not affect screen mirroring</string>
     <string name="setting_audio_auto_buffer">Automatic software audio buffer size</string>
     <string name="setting_audio_auto_buffer_desc">Adaptively tune the software audio buffer according to network conditions and device performance; slider adjusts how much jitter the buffer can absorb</string>
     <string name="audio_adaptive_value">%1$d%% (%2$s)</string>
